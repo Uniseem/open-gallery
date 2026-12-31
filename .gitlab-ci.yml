@@ -53,11 +53,13 @@ image-gallery:
 
     docker buildx build --platform linux/amd64,linux/arm64 --label "org.opencontainers.image.revision=$CI_COMMIT_SHA" -f Dockerfile  -t "$image:$RELEASE_TAG" -t "$image:sha-$CI_COMMIT_SHA" -t "$image:latest" "$@" .
     printf "%s\n" "$image:$RELEASE_TAG" > images/gallery.ref
+  - sh .gitlab/release/delivery.sh send images
   artifacts:
     name: $CI_PROJECT_PATH_SLUG-$CI_COMMIT_SHORT_SHA-image-gallery
     expire_in: 14 days
     paths:
     - images/gallery.*
+    - .delivery/$CI_JOB_ID/
 check-builder:
   stage: prepare
   tags:
