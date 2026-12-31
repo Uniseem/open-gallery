@@ -1,0 +1,78 @@
+stages:
+- prepare
+- build
+- package
+- images
+- deliver
+variables:
+  GIT_DEPTH: '30'
+  GIT_STRATEGY: clone
+image-gallery:
+  stage: images
+  tags:
+  - linux
+  - docker
+  rules:
+  - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"
+  - if: ($CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api") && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"
+      && $RELEASE_TAG
+  image:
+    name: moby/buildkit:rootless
+    entrypoint:
+    - ''
+  variables:
+    BUILDKITD_FLAGS: --oci-worker-no-process-sandbox
+  script:
+  - |-
+    set -eu
+    export RELEASE_TAG="${CI_COMMIT_TAG:-${RELEASE_TAG:-}}"
+    printf '%s\n' "$RELEASE_TAG" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9_.-]{0,110}$' || exit 2
+    image="${IMAGE_OVERRIDE_GALLERY:-ghcr.io/uniseem/open-gallery}"
+    mkdir -p ./images
+    build_image() {
+      buildctl-daemonless.sh build --frontend dockerfile.v0 \
+        --local context=. --local dockerfile=. --opt filename=Dockerfile \
+        --opt "platform=$1" --opt "label:org.opencontainers.image.revision=$CI_COMMIT_SHA" \
+         --output "$2"
+    }
+    if [ "${PUSH_IMAGES:-0}" = 1 ]; then
+      : "${GHCR_USER:?set a protected registry user}" "${GHCR_TOKEN:?set a protected registry token}"
+      umask 077
+      export DOCKER_CONFIG="$(mktemp -d)"
+      auth=$(printf '%s:%s' "$GHCR_USER" "$GHCR_TOKEN" | base64 | tr -d '\n')
+      printf '{"auths":{"ghcr.io":{"auth":"%s"}}}' "$auth" > "$DOCKER_CONFIG/config.json"
+      names="$image:$RELEASE_TAG"
+      names="$names,$image:sha-$CI_COMMIT_SHA"
+      names="$names,$image:latest"
+      build_image "linux/amd64,linux/arm64" "type=image,\"name=$names\",push=true"
+      printf '%s\n' "$names" > images/gallery.published
+    else
+      build_image "linux/amd64,linux/arm64" "type=oci,name=$image:$RELEASE_TAG,dest=images/gallery.oci.tar"
+    fi
+  artifacts:
+    name: $CI_PROJECT_PATH_SLUG-$CI_COMMIT_SHORT_SHA-image-gallery
+    expire_in: 14 days
+    paths:
+    - images/gallery.*
+check-builder:
+  stage: prepare
+  tags:
+  - linux
+  - docker
+  rules:
+  - if: $CI_PIPELINE_SOURCE == "api" && $CHECK_TOOLS == "1" && $CI_COMMIT_REF_PROTECTED == "true" && $RELEASE_TAG == null && $CI_COMMIT_TAG == null
+  image:
+    name: moby/buildkit:rootless
+    entrypoint:
+    - ''
+  variables:
+    BUILDKITD_FLAGS: --oci-worker-no-process-sandbox
+    GIT_STRATEGY: empty
+  script:
+  - |-
+    set -eu
+    mkdir smoke
+    printf 'ok\n' > smoke/ok
+    printf 'FROM scratch\nCOPY ok /ok\n' > smoke/Dockerfile
+    buildctl-daemonless.sh build --frontend dockerfile.v0 --local context=smoke --local dockerfile=smoke --output type=oci,dest=smoke.tar
+    test -s smoke.tar
