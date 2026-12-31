@@ -10,45 +10,49 @@ variables:
 image-gallery:
   stage: images
   tags:
-  - linux
-  - docker
+  - release-images
   rules:
   - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"
   - if: ($CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api") && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"
       && $RELEASE_TAG
-  image:
-    name: moby/buildkit:rootless
-    entrypoint:
-    - ''
+  image: docker:29-cli
   variables:
-    BUILDKITD_FLAGS: --oci-worker-no-process-sandbox
+    DOCKER_TLS_CERTDIR: /certs
+    DOCKER_HOST: tcp://docker:2376
+    DOCKER_TLS_VERIFY: '1'
+    DOCKER_CERT_PATH: /certs/client
+  services:
+  - name: docker:29-dind-rootless
+    alias: docker
+    variables:
+      HEALTHCHECK_TCP_PORT: '2376'
   script:
   - |-
     set -eu
     export RELEASE_TAG="${CI_COMMIT_TAG:-${RELEASE_TAG:-}}"
     printf '%s\n' "$RELEASE_TAG" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9_.-]{0,110}$' || exit 2
+    for i in $(seq 1 45); do
+      docker info >/dev/null 2>&1 && break
+      sleep 2
+    done
+    docker version
+    docker context create builder --docker "host=$DOCKER_HOST,ca=$DOCKER_CERT_PATH/ca.pem,cert=$DOCKER_CERT_PATH/cert.pem,key=$DOCKER_CERT_PATH/key.pem"
+    unset DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH
+    docker context use builder
+    docker buildx create builder --name release --driver docker-container --use
+    docker buildx inspect --bootstrap
     image="${IMAGE_OVERRIDE_GALLERY:-ghcr.io/uniseem/open-gallery}"
-    mkdir -p ./images
-    build_image() {
-      buildctl-daemonless.sh build --frontend dockerfile.v0 \
-        --local context=. --local dockerfile=. --opt filename=Dockerfile \
-        --opt "platform=$1" --opt "label:org.opencontainers.image.revision=$CI_COMMIT_SHA" \
-         --output "$2"
-    }
+    mkdir -p images
     if [ "${PUSH_IMAGES:-0}" = 1 ]; then
       : "${GHCR_USER:?set a protected registry user}" "${GHCR_TOKEN:?set a protected registry token}"
-      umask 077
-      export DOCKER_CONFIG="$(mktemp -d)"
-      auth=$(printf '%s:%s' "$GHCR_USER" "$GHCR_TOKEN" | base64 | tr -d '\n')
-      printf '{"auths":{"ghcr.io":{"auth":"%s"}}}' "$auth" > "$DOCKER_CONFIG/config.json"
-      names="$image:$RELEASE_TAG"
-      names="$names,$image:sha-$CI_COMMIT_SHA"
-      names="$names,$image:latest"
-      build_image "linux/amd64,linux/arm64" "type=image,\"name=$names\",push=true"
-      printf '%s\n' "$names" > images/gallery.published
+      printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+      set -- --push
     else
-      build_image "linux/amd64,linux/arm64" "type=oci,name=$image:$RELEASE_TAG,dest=images/gallery.oci.tar"
+      set -- --output "type=oci,dest=images/gallery.oci.tar"
     fi
+
+    docker buildx build --platform linux/amd64,linux/arm64 --label "org.opencontainers.image.revision=$CI_COMMIT_SHA" -f Dockerfile  -t "$image:$RELEASE_TAG" -t "$image:sha-$CI_COMMIT_SHA" -t "$image:latest" "$@" .
+    printf "%s\n" "$image:$RELEASE_TAG" > images/gallery.ref
   artifacts:
     name: $CI_PROJECT_PATH_SLUG-$CI_COMMIT_SHORT_SHA-image-gallery
     expire_in: 14 days
@@ -57,22 +61,35 @@ image-gallery:
 check-builder:
   stage: prepare
   tags:
-  - linux
-  - docker
+  - release-images
   rules:
   - if: $CI_PIPELINE_SOURCE == "api" && $CHECK_TOOLS == "1" && $CI_COMMIT_REF_PROTECTED == "true" && $RELEASE_TAG == null && $CI_COMMIT_TAG == null
-  image:
-    name: moby/buildkit:rootless
-    entrypoint:
-    - ''
+  image: docker:29-cli
+  services:
+  - name: docker:29-dind-rootless
+    alias: docker
+    variables:
+      HEALTHCHECK_TCP_PORT: '2376'
   variables:
-    BUILDKITD_FLAGS: --oci-worker-no-process-sandbox
+    DOCKER_TLS_CERTDIR: /certs
+    DOCKER_HOST: tcp://docker:2376
+    DOCKER_TLS_VERIFY: '1'
+    DOCKER_CERT_PATH: /certs/client
     GIT_STRATEGY: empty
   script:
   - |-
+    for i in $(seq 1 45); do
+      docker info >/dev/null 2>&1 && break
+      sleep 2
+    done
+    docker version
+    docker context create builder --docker "host=$DOCKER_HOST,ca=$DOCKER_CERT_PATH/ca.pem,cert=$DOCKER_CERT_PATH/cert.pem,key=$DOCKER_CERT_PATH/key.pem"
+    unset DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH
+    docker context use builder
+    docker buildx create builder --name release --driver docker-container --use
+    docker buildx inspect --bootstrap
     set -eu
     mkdir smoke
-    printf 'ok\n' > smoke/ok
-    printf 'FROM scratch\nCOPY ok /ok\n' > smoke/Dockerfile
-    buildctl-daemonless.sh build --frontend dockerfile.v0 --local context=smoke --local dockerfile=smoke --output type=oci,dest=smoke.tar
+    printf 'FROM alpine:3.22\nRUN uname -m > /result\n' > smoke/Dockerfile
+    docker buildx build --platform linux/amd64,linux/arm64 --output type=oci,dest=smoke.tar smoke
     test -s smoke.tar
