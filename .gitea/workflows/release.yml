@@ -1,0 +1,141 @@
+name: Release
+'on':
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        type: string
+        required: false
+        description: Version to build
+      check_tools:
+        type: string
+        required: false
+        description: 1 = runner self-test only
+      push_images:
+        type: string
+        required: false
+        description: 1 = publish registry images
+      manual_job:
+        type: string
+        required: false
+        description: Optional job name (npm-publish or development)
+permissions:
+  contents: read
+jobs:
+  image-gallery:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_tag != '' && inputs.check_tools != '1' }}
+    runs-on: bero-images
+    container:
+      image: docker:29-cli
+    env:
+      DOCKER_TLS_CERTDIR: /certs
+      DOCKER_HOST: tcp://docker:2376
+      DOCKER_TLS_VERIFY: '1'
+      DOCKER_CERT_PATH: /certs/client
+      CI_PROJECT_DIR: ${{ github.workspace }}
+      CI_COMMIT_SHA: ${{ github.sha }}
+      CI_COMMIT_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
+      CI_JOB_NAME: image-gallery
+      CI_JOB_ID: ${{ github.run_id }}-image-gallery
+      RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag || '' }}
+      PUSH_IMAGES: ${{ inputs.push_images || '0' }}
+      GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+      GHCR_USER: ${{ secrets.GHCR_USER }}
+      IMAGE_OVERRIDE_GALLERY: ${{ vars.IMAGE_OVERRIDE_GALLERY }}
+    steps:
+    - run: apk add --no-cache git bash tar gzip ca-certificates
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 30
+        persist-credentials: false
+    - name: image-gallery
+      shell: bash
+      run: |-
+        set -e
+        export CI_COMMIT_SHORT_SHA="$(printf %.8s "$CI_COMMIT_SHA")"
+        set -eu
+        export RELEASE_TAG="${CI_COMMIT_TAG:-${RELEASE_TAG:-}}"
+        printf '%s\n' "$RELEASE_TAG" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9_.-]{0,110}$' || exit 2
+        for i in $(seq 1 45); do
+          docker info >/dev/null 2>&1 && break
+          sleep 2
+        done
+        docker version
+        docker context create builder --docker "host=$DOCKER_HOST,ca=$DOCKER_CERT_PATH/ca.pem,cert=$DOCKER_CERT_PATH/cert.pem,key=$DOCKER_CERT_PATH/key.pem"
+        unset DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH
+        docker context use builder
+        docker buildx create builder --name "release-$CI_JOB_ID" --driver docker-container --use
+        trap 'docker buildx rm "release-$CI_JOB_ID" >/dev/null 2>&1 || true' EXIT
+        docker buildx inspect --bootstrap
+        image="${IMAGE_OVERRIDE_GALLERY:-ghcr.io/uniseem/open-gallery}"
+        mkdir -p images
+        if [ "${PUSH_IMAGES:-0}" = 1 ]; then
+          : "${GHCR_USER:?set a protected registry user}" "${GHCR_TOKEN:?set a protected registry token}"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+          set -- --push
+        else
+          set -- --output "type=oci,dest=images/gallery.oci.tar"
+        fi
+
+        docker buildx build --platform linux/amd64,linux/arm64 --label "org.opencontainers.image.revision=$CI_COMMIT_SHA" -f Dockerfile  -t "$image:$RELEASE_TAG" -t "$image:sha-$CI_COMMIT_SHA" -t "$image:latest" "$@" .
+        printf "%s\n" "$image:$RELEASE_TAG" > images/gallery.ref
+    - name: Package output
+      shell: bash
+      run: |-
+        set -eu
+        mkdir -p .handoff
+        tar -czf .handoff/bundle.tar.gz images/gallery.*
+        printf "%s" "$CI_COMMIT_SHA" >.handoff/commit
+        printf "%s" "$RELEASE_TAG" >.handoff/tag
+        sha256sum .handoff/bundle.tar.gz | cut -d" " -f1 >.handoff/sha256
+    - uses: actions/upload-artifact@v4
+      with:
+        name: image-gallery
+        path: .handoff/
+        if-no-files-found: error
+        retention-days: 14
+        compression-level: 0
+        include-hidden-files: true
+  check-builder:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.check_tools == '1' && !inputs.release_tag }}
+    runs-on: bero-images
+    container:
+      image: docker:29-cli
+    env:
+      DOCKER_TLS_CERTDIR: /certs
+      DOCKER_HOST: tcp://docker:2376
+      DOCKER_TLS_VERIFY: '1'
+      DOCKER_CERT_PATH: /certs/client
+      CI_PROJECT_DIR: ${{ github.workspace }}
+      CI_COMMIT_SHA: ${{ github.sha }}
+      CI_COMMIT_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
+      CI_JOB_NAME: check-builder
+      CI_JOB_ID: ${{ github.run_id }}-check-builder
+      RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag || '' }}
+      PUSH_IMAGES: ${{ inputs.push_images || '0' }}
+    steps:
+    - run: apk add --no-cache git bash tar gzip ca-certificates
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 30
+        persist-credentials: false
+    - name: check-builder
+      shell: bash
+      run: |-
+        set -e
+        export CI_COMMIT_SHORT_SHA="$(printf %.8s "$CI_COMMIT_SHA")"
+        for i in $(seq 1 45); do
+          docker info >/dev/null 2>&1 && break
+          sleep 2
+        done
+        docker version
+        docker context create builder --docker "host=$DOCKER_HOST,ca=$DOCKER_CERT_PATH/ca.pem,cert=$DOCKER_CERT_PATH/cert.pem,key=$DOCKER_CERT_PATH/key.pem"
+        unset DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH
+        docker context use builder
+        docker buildx create builder --name "release-$CI_JOB_ID" --driver docker-container --use
+        trap 'docker buildx rm "release-$CI_JOB_ID" >/dev/null 2>&1 || true' EXIT
+        docker buildx inspect --bootstrap
+        set -eu
+        mkdir smoke
+        printf 'FROM alpine:3.22\nRUN uname -m > /result\n' > smoke/Dockerfile
+        docker buildx build --platform linux/amd64,linux/arm64 --output type=oci,dest=smoke.tar smoke
+        test -s smoke.tar
