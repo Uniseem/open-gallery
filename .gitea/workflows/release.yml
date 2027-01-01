@@ -42,7 +42,7 @@ jobs:
       GHCR_USER: ${{ secrets.GHCR_USER }}
       IMAGE_OVERRIDE_GALLERY: ${{ vars.IMAGE_OVERRIDE_GALLERY }}
     steps:
-    - run: apk add --no-cache git bash tar gzip ca-certificates
+    - run: apk add --no-cache nodejs git bash tar gzip ca-certificates
     - uses: actions/checkout@v4
       with:
         fetch-depth: 30
@@ -63,7 +63,7 @@ jobs:
         docker context create builder --docker "host=$DOCKER_HOST,ca=$DOCKER_CERT_PATH/ca.pem,cert=$DOCKER_CERT_PATH/cert.pem,key=$DOCKER_CERT_PATH/key.pem"
         unset DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH
         docker context use builder
-        docker buildx create builder --name "release-$CI_JOB_ID" --driver docker-container --use
+        docker buildx create builder --name "release-$CI_JOB_ID" --driver docker-container --driver-opt env.HTTPS_PROXY="$HTTPS_PROXY" --use
         trap 'docker buildx rm "release-$CI_JOB_ID" >/dev/null 2>&1 || true' EXIT
         docker buildx inspect --bootstrap
         image="${IMAGE_OVERRIDE_GALLERY:-ghcr.io/uniseem/open-gallery}"
@@ -113,7 +113,7 @@ jobs:
       RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag || '' }}
       PUSH_IMAGES: ${{ inputs.push_images || '0' }}
     steps:
-    - run: apk add --no-cache git bash tar gzip ca-certificates
+    - run: apk add --no-cache nodejs git bash tar gzip ca-certificates
     - uses: actions/checkout@v4
       with:
         fetch-depth: 30
@@ -131,7 +131,7 @@ jobs:
         docker context create builder --docker "host=$DOCKER_HOST,ca=$DOCKER_CERT_PATH/ca.pem,cert=$DOCKER_CERT_PATH/cert.pem,key=$DOCKER_CERT_PATH/key.pem"
         unset DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH
         docker context use builder
-        docker buildx create builder --name "release-$CI_JOB_ID" --driver docker-container --use
+        docker buildx create builder --name "release-$CI_JOB_ID" --driver docker-container --driver-opt env.HTTPS_PROXY="$HTTPS_PROXY" --use
         trap 'docker buildx rm "release-$CI_JOB_ID" >/dev/null 2>&1 || true' EXIT
         docker buildx inspect --bootstrap
         set -eu
